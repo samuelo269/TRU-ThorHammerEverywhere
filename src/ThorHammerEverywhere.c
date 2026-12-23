@@ -2,16 +2,18 @@
 // - Always gives Lara Thor's Hammer on level start / save load / costume change
 // - Always removes the per-level "hammer allowed" restriction (attribute 0x40C)
 // - Hammer bolt types: swap the hammer's projectile (lightning, Natla's fireball, ...)
-// - Rapid fire / power multipliers for the hammer (experimental)
+// - Power multiplier for the hammer (experimental)
 // - Slow-motion ("bullet time") toggle via hotkey
-// - F7 in-game overlay menu
+// - F7 in-game overlay menu (+ debug enemy spawner and fire-rate probe)
 // - Strips Natla's Fireball weapon (added by v0.4) from the inventory: it has no model for Lara
 #include <windows.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define MOD_VERSION "0.6.2"
+#define MOD_VERSION "0.6.3"
 
 // --- game addresses ---------------------------------------------------------------------------
 #define ADDR_INIT_FROM_LISTS   0x7198D0 // Inventory::InitFromLists(lists) thiscall, ret 4
@@ -41,6 +43,10 @@
 #define ADDR_BOX_MIN_Y         0x9CE6A0
 #define ADDR_BOX_MAX_X         0x9CE6C8
 #define ADDR_BOX_MAX_Y         0x9CE6B0
+#define ADDR_GAME_TRACKER      0xE7F088 // GameTracker; +0x0C playerInstance, +0xC0 StreamUnitID
+#define ADDR_TRACKER_BY_NAME   0x5C17D0 // ObjectTracker* STREAM_GetObjectTrackerByName(char*) cdecl
+#define ADDR_POLL_LOAD_QUEUE   0x5C1DA0 // bool STREAM_PollLoadQueue() cdecl
+#define ADDR_BIRTH_NO_PARENT   0x5BD0F0 // Instance* INSTANCE_BirthObjectNoParent(unit, pos, rot, intro, obj, model, fx)
 
 #define NUM_SLOTS     15
 #define HAMMER_SLOT   2
@@ -71,6 +77,10 @@ typedef void (__cdecl *FontSetCursor_t)(float x, float y);
 typedef void (__fastcall *FontPrint_t)(void* font, void* edx, const char* text, int backdrop);
 typedef float (__fastcall *FontGetHeight_t)(void* font, void* edx);
 typedef float (__fastcall *FontGetWidth_t)(void* font, void* edx, const char* text);
+typedef char* (__cdecl *TrackerByName_t)(const char* name);
+typedef char (__cdecl *PollLoadQueue_t)(void);
+typedef char* (__cdecl *BirthNoParent_t)(int unitId, float* pos, float* rot, void* intro, void* object,
+                                         int modelNum, int initEffects);
 
 static const unsigned char kInitPrologue[] = { 0x53, 0x56, 0x57, 0x8B, 0xD9 };
 static const unsigned char kCall1[] = { 0xE8, 0xD0, 0x97, 0xFF, 0xFF };
@@ -99,16 +109,25 @@ static const int g_slowSpeeds[] = { 25, 35, 50, 70 };
 #define NUM_SLOW_SPEEDS ((int)(sizeof g_slowSpeeds / sizeof g_slowSpeeds[0]))
 
 typedef struct { const char* label; float mult; } Level;
-// Multiplier for the fire-mode delays (lower = faster shooting).
-static const Level g_rapidLevels[] = { { "Normal", 1.0f }, { "Fast", 0.35f }, { "Storm", 0.1f } };
 // Multiplier for the fire-mode damage factors.
 static const Level g_powerLevels[] = { { "x1", 1.0f }, { "x3", 3.0f }, { "x10", 10.0f } };
-#define NUM_RAPID ((int)(sizeof g_rapidLevels / sizeof g_rapidLevels[0]))
 #define NUM_POWER ((int)(sizeof g_powerLevels / sizeof g_powerLevels[0]))
 
+// Debug enemy spawner (objects from objectlist.txt that exist as .drm in bigfile.000).
+typedef struct { const char* object; const char* label; } EnemyType;
+static const EnemyType g_enemies[] = {
+    { "yeti_thrall",    "Yeti Thrall" },
+    { "viking_thrall",  "Viking Thrall" },
+    { "mayan_thrall",   "Mayan Thrall" },
+    { "panther_thrall", "Panther Thrall" },
+    { "tiger",          "Tiger" },
+    { "merc_deux",      "Mercenary" },
+};
+#define NUM_ENEMIES ((int)(sizeof g_enemies / sizeof g_enemies[0]))
+
 static int g_bolt;            // index into g_bolts
-static int g_rapid;           // index into g_rapidLevels
 static int g_power;           // index into g_powerLevels
+static int g_enemy;           // index into g_enemies
 static int g_slowMo;
 static int g_slowSpeed = 35;  // percent of normal speed
 static int g_slowApplied;
@@ -294,10 +313,9 @@ static void __fastcall Hook_RestoreInventory(void* inv, void* edx)
 // (instant lightning), so other projectiles need a launch speed or they just hang in the air.
 #define MAX_FIRE_MODES 4
 #define FIRE_SPEED_OFS 0x0C
-#define FIRE_DELAY_OFS 0x68 // two floats: fire delays (uzi 1/0.5, hammer 20/6)
 static const int kDamageOfs[4] = { 0x18, 0x20, 0x24, 0x28 }; // damage factors (shotgun 15, others 1-5)
 
-typedef struct { float speed, delay[2], damage[4]; } FireOrig;
+typedef struct { float speed, damage[4]; } FireOrig;
 static char* g_hammerObj;
 static unsigned char* g_fireModes[MAX_FIRE_MODES];
 static FireOrig g_fireOrig[MAX_FIRE_MODES];
@@ -334,8 +352,6 @@ static int ScanFireModes(const unsigned char* base, size_t len)
         if (keepOrig) continue;
         FireOrig* o = &g_fireOrig[n];
         o->speed = *FireF(n, FIRE_SPEED_OFS);
-        o->delay[0] = *FireF(n, FIRE_DELAY_OFS);
-        o->delay[1] = *FireF(n, FIRE_DELAY_OFS + 4);
         for (int k = 0; k < 4; k++) o->damage[k] = *FireF(n, kDamageOfs[k]);
     }
     return g_fireCount;
@@ -377,10 +393,10 @@ static int FindHammerFireModes(void)
         size_t avail = (size_t)((char*)mbi.BaseAddress + mbi.RegionSize - p);
         if (ScanFireModes((unsigned char*)p, avail < 0x3000 ? avail : 0x3000))
             Log("Hammer fire modes found: object %p, data %p (candidate %d), %d modes at +%X/+%X, "
-                "speed %.0f, delays %.1f/%.1f, damage %.1f",
+                "speed %.0f, damage %.1f/%.1f/%.1f/%.1f",
                 obj, p, c, g_fireCount, (unsigned)((char*)g_fireModes[0] - p),
-                (unsigned)((char*)g_fireModes[g_fireCount - 1] - p),
-                g_fireOrig[0].speed, g_fireOrig[0].delay[0], g_fireOrig[0].delay[1], g_fireOrig[0].damage[0]);
+                (unsigned)((char*)g_fireModes[g_fireCount - 1] - p), g_fireOrig[0].speed,
+                g_fireOrig[0].damage[0], g_fireOrig[0].damage[1], g_fireOrig[0].damage[2], g_fireOrig[0].damage[3]);
     }
     if (!g_fireCount) {
         Log("WARNING: hammer fire modes not found (object %p); bolt types disabled", obj);
@@ -404,14 +420,12 @@ static void ApplyBolt(void)
     }
     int want = g_bolts[bolt].object;
     if (!FindHammerFireModes()) return;
-    float rapid = g_rapidLevels[g_rapid].mult, power = g_powerLevels[g_power].mult;
+    float power = g_powerLevels[g_power].mult;
     for (int i = 0; i < g_fireCount; i++) {
         const FireOrig* o = &g_fireOrig[i];
         unsigned short* ids = FireIds(i);
         ids[0] = ids[1] = (unsigned short)want;
         *FireF(i, FIRE_SPEED_OFS) = g_bolts[bolt].speed > 0.0f ? g_bolts[bolt].speed : o->speed;
-        *FireF(i, FIRE_DELAY_OFS) = o->delay[0] * rapid;
-        *FireF(i, FIRE_DELAY_OFS + 4) = o->delay[1] * rapid;
         for (int k = 0; k < 4; k++) *FireF(i, kDamageOfs[k]) = o->damage[k] * power;
     }
     if (g_boltApplied != want) {
@@ -433,8 +447,142 @@ static void ApplySlowMo(int playing)
     }
 }
 
+// --- debug: enemy spawner ---------------------------------------------------------------------
+static void SpawnEnemy(void)
+{
+    char* gt = (char*)ADDR_GAME_TRACKER;
+    char* lara = *(char**)(gt + 0x0C);
+    const EnemyType* e = &g_enemies[g_enemy];
+    if (!lara || !Readable(lara, 0x40)) { Status("Spawn: no player loaded"); return; }
+    if (ObjectId(e->object) <= 0) { Status("Spawn: %s not in object list", e->object); return; }
+
+    char* tracker = ((TrackerByName_t)ADDR_TRACKER_BY_NAME)(e->object);
+    if (!tracker) { Status("Spawn: could not request %s", e->object); return; }
+    DWORD t0 = GetTickCount();
+    while (*(short*)(tracker + 0xE) != 2 && ((PollLoadQueue_t)ADDR_POLL_LOAD_QUEUE)() &&
+           GetTickCount() - t0 < 20000) {}
+    void* object = *(void**)(tracker + 8);
+    if (*(short*)(tracker + 0xE) != 2 || !object) { Status("Spawn: %s failed to load", e->label); return; }
+
+    // cdc vectors are 16-byte aligned (x, y, z, w); rotation is Euler radians, z = heading.
+    static float pos[4] __attribute__((aligned(16))), rot[4] __attribute__((aligned(16)));
+    memcpy(pos, lara + 0x20, sizeof pos);
+    memcpy(rot, lara + 0x30, sizeof rot);
+    float yaw = rot[2];
+    pos[0] -= sinf(yaw) * 350.0f;
+    pos[1] += cosf(yaw) * 350.0f;
+    rot[2] = yaw + 3.14159265f;
+    char* inst = ((BirthNoParent_t)ADDR_BIRTH_NO_PARENT)(*(int*)(gt + 0xC0), pos, rot, NULL, object, 0, 1);
+    Status("Spawned %s%s (load %lu ms)", e->label, inst ? "" : " - FAILED", GetTickCount() - t0);
+}
+
+// --- debug: fire-rate probe -------------------------------------------------------------------
+// Samples memory around Lara and the hammer for 6 s (2 s idle, 4 s shooting) and logs every dword
+// that only changes while shooting; used to find the hammer's real fire cooldown.
+#define PROBE_REGIONS   5
+#define PROBE_INTERVAL  25
+#define PROBE_IDLE      80
+#define PROBE_SAMPLES   240
+typedef struct { const char* name; char* base; unsigned size; } ProbeRegion;
+static ProbeRegion g_probeRegion[PROBE_REGIONS];
+static unsigned g_probeDwords;
+static unsigned* g_probeData;
+static int g_probeCount = -1;
+static DWORD g_probeNext;
+
+static int ProbeAddRegion(int i, const char* name, char* base, unsigned size)
+{
+    for (int k = 0; k < i; k++) if (g_probeRegion[k].base == base) base = NULL;
+    if (!Readable(base, size)) base = NULL;
+    g_probeRegion[i].name = name;
+    g_probeRegion[i].base = base;
+    g_probeRegion[i].size = base ? size : 0;
+    return base ? (int)(size / 4) : 0;
+}
+
+static void StartProbe(void)
+{
+    char* lara = *(char**)(ADDR_GAME_TRACKER + 0x0C);
+    char* player = *(char**)ADDR_PLAYER_PTR;
+    void* inv = GetInventory();
+    if (!lara || !player || !inv) { Status("Probe: no player loaded"); return; }
+    int slot = FindWeaponSlot(inv, HAMMER_OBJECT);
+    char* weapon = slot >= 0 ? (char*)((GetWeapon_t)ADDR_GET_WEAPON)(inv, 0, slot, 0) : NULL;
+    char* wdata = weapon && Readable(weapon + 0x50, 4) ? *(char**)(weapon + 0x50) : NULL;
+    unsigned n = 0;
+    n += ProbeAddRegion(0, "lara", lara, 0x800);
+    n += ProbeAddRegion(1, "player", player, 0x1000);
+    n += ProbeAddRegion(2, "inventory", (char*)inv, 0x400);
+    n += ProbeAddRegion(3, "hammer", weapon, 0x400);
+    n += ProbeAddRegion(4, "hammerData", wdata, 0x400);
+    free(g_probeData);
+    g_probeData = (unsigned*)calloc((size_t)n * PROBE_SAMPLES, 4);
+    if (!g_probeData) { Status("Probe: out of memory"); return; }
+    g_probeDwords = n;
+    g_probeCount = 0;
+    g_probeNext = GetTickCount();
+    Log("Probe start: lara %p player %p inv %p hammer slot %d inst %p data %p (current slot %d)",
+        lara, player, inv, slot, weapon, wdata, (signed char)player[0x50D]);
+}
+
+static void FormatDword(char* out, size_t n, unsigned v)
+{
+    float f; memcpy(&f, &v, 4);
+    unsigned exp = (v >> 23) & 0xFF;
+    if (v == 0) snprintf(out, n, "0");
+    else if (exp > 90 && exp < 170) snprintf(out, n, "%.3g", f);
+    else snprintf(out, n, "#%X", v);
+}
+
+static void FinishProbe(void)
+{
+    int lines = 0;
+    Log("Probe result: dwords that changed only while shooting (values every 250 ms):");
+    unsigned idx = 0;
+    for (int r = 0; r < PROBE_REGIONS; r++) {
+        for (unsigned d = 0; d < g_probeRegion[r].size / 4; d++, idx++) {
+            int idleChange = 0, fireChange = 0;
+            for (int s = 1; s < PROBE_SAMPLES; s++) {
+                unsigned a = g_probeData[(size_t)(s - 1) * g_probeDwords + idx];
+                unsigned b = g_probeData[(size_t)s * g_probeDwords + idx];
+                if (a != b) { if (s < PROBE_IDLE) idleChange = 1; else fireChange++; }
+            }
+            if (idleChange || !fireChange || lines >= 400) continue;
+            char line[512], v[24];
+            int len = snprintf(line, sizeof line, "  %s+%03X (%d changes):", g_probeRegion[r].name, d * 4, fireChange);
+            for (int s = PROBE_IDLE - 1; s < PROBE_SAMPLES && len < (int)sizeof line - 24; s += 10) {
+                FormatDword(v, sizeof v, g_probeData[(size_t)s * g_probeDwords + idx]);
+                len += snprintf(line + len, sizeof line - len, " %s", v);
+            }
+            Log("%s", line);
+            lines++;
+        }
+    }
+    Log("Probe end (%d lines)", lines);
+    free(g_probeData);
+    g_probeData = NULL;
+    g_probeCount = -1;
+    Status("Probe finished - send ThorHammerEverywhere.log");
+}
+
+static void UpdateProbe(void)
+{
+    if (g_probeCount < 0 || GetTickCount() < g_probeNext) return;
+    g_probeNext += PROBE_INTERVAL;
+    unsigned* row = g_probeData + (size_t)g_probeCount * g_probeDwords;
+    for (int r = 0; r < PROBE_REGIONS; r++) {
+        unsigned words = g_probeRegion[r].size / 4;
+        if (words && Readable(g_probeRegion[r].base, g_probeRegion[r].size))
+            memcpy(row, g_probeRegion[r].base, words * 4);
+        row += words;
+    }
+    if (g_probeCount == 0) Status("PROBE: stand still, don't shoot (2 s)...");
+    if (g_probeCount == PROBE_IDLE) Status("PROBE: HOLD FIRE NOW! (4 s)");
+    if (++g_probeCount >= PROBE_SAMPLES) FinishProbe();
+}
+
 // --- overlay menu -----------------------------------------------------------------------------
-enum { M_BOLT, M_RAPID, M_POWER, M_SLOWMO, M_SLOW_SPEED, M_GIVE_HAMMER, M_COUNT };
+enum { M_BOLT, M_POWER, M_SLOWMO, M_SLOW_SPEED, M_ENEMY, M_SPAWN, M_GIVE_HAMMER, M_PROBE, M_COUNT };
 
 static int KeyPressed(int vk)
 {
@@ -468,11 +616,6 @@ static void RunMenuItem(int item)
         Status("Hammer bolts: %s%s", g_bolts[g_bolt].label,
                g_bolts[g_bolt].object != PR_THORBOLT && !LoadedObject(g_bolts[g_bolt].object) ? " (loading...)" : "");
         break;
-    case M_RAPID:
-        g_rapid = (g_rapid + 1) % NUM_RAPID;
-        SaveIniInt("RapidFire", g_rapid);
-        Status("Rapid fire: %s", g_rapidLevels[g_rapid].label);
-        break;
     case M_POWER:
         g_power = (g_power + 1) % NUM_POWER;
         SaveIniInt("Power", g_power);
@@ -489,7 +632,16 @@ static void RunMenuItem(int item)
         Status("Slow motion speed: %d%%", g_slowSpeed);
         break;
     }
+    case M_ENEMY:
+        g_enemy = (g_enemy + 1) % NUM_ENEMIES;
+        SaveIniInt("SpawnEnemy", g_enemy);
+        Status("Enemy to spawn: %s", g_enemies[g_enemy].label);
+        break;
+    case M_SPAWN: SpawnEnemy(); break;
     case M_GIVE_HAMMER: GiveHammerNow(); break;
+    case M_PROBE:
+        if (g_probeCount < 0) StartProbe();
+        break;
     }
 }
 
@@ -570,10 +722,7 @@ static void DrawMenu(void)
     snprintf(rows[M_BOLT].label, sizeof rows[0].label, "Hammer bolts");
     snprintf(rows[M_BOLT].value, sizeof rows[0].value, "%s%s", g_bolts[g_bolt].label, boltLoading ? "  (loading)" : "");
     rows[M_BOLT].color = COL_VALUE;
-    snprintf(rows[M_RAPID].label, sizeof rows[0].label, "Rapid fire");
-    snprintf(rows[M_RAPID].value, sizeof rows[0].value, "%s", g_rapidLevels[g_rapid].label);
-    rows[M_RAPID].color = g_rapid ? COL_ON : COL_VALUE;
-    snprintf(rows[M_POWER].label, sizeof rows[0].label, "Power");
+    snprintf(rows[M_POWER].label, sizeof rows[0].label, "Power (experimental)");
     snprintf(rows[M_POWER].value, sizeof rows[0].value, "%s", g_powerLevels[g_power].label);
     rows[M_POWER].color = g_power ? COL_ON : COL_VALUE;
     snprintf(rows[M_SLOWMO].label, sizeof rows[0].label, "Slow motion");
@@ -584,6 +733,13 @@ static void DrawMenu(void)
     rows[M_SLOW_SPEED].color = COL_VALUE;
     snprintf(rows[M_GIVE_HAMMER].label, sizeof rows[0].label, "Give Thor's Hammer now");
     rows[M_GIVE_HAMMER].color = COL_VALUE;
+    snprintf(rows[M_ENEMY].label, sizeof rows[0].label, "Debug: enemy type");
+    snprintf(rows[M_ENEMY].value, sizeof rows[0].value, "%s", g_enemies[g_enemy].label);
+    rows[M_ENEMY].color = COL_VALUE;
+    snprintf(rows[M_SPAWN].label, sizeof rows[0].label, "Debug: spawn enemy in front of Lara");
+    snprintf(rows[M_PROBE].label, sizeof rows[0].label, "Debug: fire-rate probe");
+    snprintf(rows[M_PROBE].value, sizeof rows[0].value, "%s", g_probeCount >= 0 ? "RUNNING" : "");
+    rows[M_PROBE].color = COL_ON;
 
     char title[] = "THOR'S HAMMER MOD";
     char ver[] = "v" MOD_VERSION;
@@ -594,7 +750,7 @@ static void DrawMenu(void)
     snprintf(info2, sizeof info2, "F7 close   1-%d select   %s slow motion", M_COUNT, slowName);
     int showStatus = g_status[0] && GetTickCount() - g_statusTime < 6000;
 
-    float keyW = TextWidth("[6]") + h * 0.6f, labelW = 0.0f, valueW = 0.0f;
+    float keyW = TextWidth("[8]") + h * 0.6f, labelW = 0.0f, valueW = 0.0f;
     for (int i = 0; i < M_COUNT; i++) {
         float lw = TextWidth(rows[i].label), vw = rows[i].value[0] ? TextWidth(rows[i].value) : 0.0f;
         if (lw > labelW) labelW = lw;
@@ -654,6 +810,7 @@ static void __cdecl Hook_GameLoop(void* gameTracker)
     ((GameLoop_t)ADDR_GAMELOOP)(gameTracker);
     char* player = *(char**)ADDR_PLAYER_PTR; // cleared by the game when Lara is unloaded
     HandleInput();
+    UpdateProbe();
     ApplySlowMo(player != NULL);
     if (player) {
         ++frame;
@@ -722,15 +879,15 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         g_slowKey   = GetPrivateProfileIntA("ThorHammer", "SlowMoKey", VK_F6, g_iniPath);
         g_slowSpeed = GetPrivateProfileIntA("ThorHammer", "SlowMoSpeed", 35, g_iniPath);
         g_bolt      = GetPrivateProfileIntA("ThorHammer", "BoltType", 0, g_iniPath);
-        g_rapid     = GetPrivateProfileIntA("ThorHammer", "RapidFire", 0, g_iniPath);
         g_power     = GetPrivateProfileIntA("ThorHammer", "Power", 0, g_iniPath);
+        g_enemy     = GetPrivateProfileIntA("ThorHammer", "SpawnEnemy", 0, g_iniPath);
         if (g_bolt < 0 || g_bolt >= NUM_BOLTS) g_bolt = 0;
-        if (g_rapid < 0 || g_rapid >= NUM_RAPID) g_rapid = 0;
+        if (g_enemy < 0 || g_enemy >= NUM_ENEMIES) g_enemy = 0;
         if (g_power < 0 || g_power >= NUM_POWER) g_power = 0;
         if (g_slowSpeed < 5 || g_slowSpeed > 100) g_slowSpeed = 35;
         DeleteFileA(g_logPath);
-        Log("ThorHammerEverywhere v" MOD_VERSION " loaded (bolts=%s, rapid=%s, power=%s, slowMoSpeed=%d%%)",
-            g_bolts[g_bolt].label, g_rapidLevels[g_rapid].label, g_powerLevels[g_power].label, g_slowSpeed);
+        Log("ThorHammerEverywhere v" MOD_VERSION " loaded (bolts=%s, power=%s, slowMoSpeed=%d%%)",
+            g_bolts[g_bolt].label, g_powerLevels[g_power].label, g_slowSpeed);
         HANDLE h = CreateThread(NULL, 0, PatchThread, NULL, 0, NULL);
         if (h) CloseHandle(h);
     }
