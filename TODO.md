@@ -2,19 +2,19 @@
 
 See [CLAUDE.md](CLAUDE.md) for context, addresses and findings.
 
-## v0.6.5: release candidate
+## v0.6.6: release
 
-User-tested in 0.6.4: all bolt types, and Power on lightning (log: 1000 -> 3000 / 10000). Bolts per shot removed in 0.6.5.
+The debug enemy spawner was removed (user request). Slow motion stays.
 
-- [ ] Quick check: Power with a single Inferno shot at an enemy should log `Power: hit ...` as well as `Power: explosion ...`.
-- [ ] User uploads `ThorHammerEverywhere-v0.6.5.zip` as a GitHub Release.
+- [ ] Quick check in game: the mod loads, and Power with a single Inferno shot logs `Power: hit ...`.
+- [ ] User uploads `ThorHammerEverywhere-v0.6.6.zip` as a GitHub Release.
 
 ## Ideas / future work
 
 - [ ] **Rapid fire, done properly:** the hammer fires once per attack animation (no cooldown timer exists).
   - Investigate speeding up Lara's hammer attack animation, or re-triggering the fire state.
   - Starting points from the probe: player `+0x588`/`+0x58C`, hammer instance `+0x220`, inventory `+0x134`.
-- [ ] **More spawnable enemies:** check `objectlist.txt` plus `bigfile.py list` for existing `.drm` files (for example `bat_enemy`, `cat_panther`, `small_albino_spider`, sharks in water). Avoid bosses and scripted actors.
+- [ ] Separate arena mod (the enemy spawner code is in git at v0.6.5). More enemies: check `objectlist.txt` plus `bigfile.py list` for existing `.drm` files (for example `bat_enemy`, `cat_panther`, `small_albino_spider`, sharks in water). Avoid bosses and scripted actors.
 - [ ] Spawn several enemies at once, or a "horde" option.
 - [ ] Chain lightning.
 - [ ] Option: no self-damage from Lara's own fireballs (`Hook_ExplosionHitsLara`).

@@ -9,7 +9,7 @@ This file hands the project over to Claude (or any AI coding assistant). Read it
 - The game exe is **never** modified on disk; all patches happen in memory at runtime.
 - The ASI is loaded by [TRLAU-menu-hook](https://github.com/TheIndra55/TRLAU-menu-hook), which provides the `binkw32.dll` proxy, `TR8-Menu-Hook.asi` and its own F8 menu.
 
-**Current version: 0.6.5** (`MOD_VERSION` in `src/ThorHammerEverywhere.c`).
+**Current version: 0.6.6** (`MOD_VERSION` in `src/ThorHammerEverywhere.c`).
 
 ## Working with the user
 
@@ -148,7 +148,7 @@ Damage values live in the projectile's block `B = [ObjectData+0xC8]`. The effect
     - `+0x68/+0x6C`: purpose unknown (see dead ends).
 - **Projectile object ids:** thorbolt 71, Natla fireball 64, Natla fireball adrenaline 792, grenade 78, spear 65. Writing these into the fire mode swaps the hammer's projectile.
 
-### Spawning enemies (works)
+### Spawning enemies (works; removed from the mod in 0.6.6, code is in git at v0.6.5)
 1. `STREAM_GetObjectTrackerByName(name)`.
 2. Loop `STREAM_PollLoadQueue()` until tracker status == 2.
 3. `INSTANCE_BirthObjectNoParent(GT->StreamUnitID, &pos, &rot, NULL, tracker->object, 0, 1)`.

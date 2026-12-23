@@ -4,15 +4,14 @@
 // - Hammer bolt types: swap the hammer's projectile (lightning, Natla's fireballs)
 // - Power: scales the damage of hits made by Lara's hammer
 // - Slow-motion ("bullet time") toggle via hotkey
-// - F7 in-game overlay menu (+ debug enemy spawner)
+// - F7 in-game overlay menu
 // - Strips Natla's Fireball weapon (added by v0.4) from the inventory: it has no model for Lara
 #include <windows.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
-#define MOD_VERSION "0.6.5"
+#define MOD_VERSION "0.6.6"
 
 // --- game addresses ---------------------------------------------------------------------------
 #define ADDR_INIT_FROM_LISTS   0x7198D0 // Inventory::InitFromLists(lists) thiscall, ret 4
@@ -42,11 +41,7 @@
 #define ADDR_BOX_MIN_Y         0x9CE6A0
 #define ADDR_BOX_MAX_X         0x9CE6C8
 #define ADDR_BOX_MAX_Y         0x9CE6B0
-#define ADDR_GAME_TRACKER      0xE7F088 // GameTracker; +0x0C playerInstance, +0xC0 StreamUnitID
-#define ADDR_TRACKER_BY_NAME   0x5C17D0 // ObjectTracker* STREAM_GetObjectTrackerByName(char*) cdecl
-#define ADDR_POLL_LOAD_QUEUE   0x5C1DA0 // bool STREAM_PollLoadQueue() cdecl
-#define ADDR_BIRTH_NO_PARENT   0x5BD0F0 // Instance* INSTANCE_BirthObjectNoParent(unit, pos, rot, intro, obj, model, fx)
-
+#define ADDR_GAME_TRACKER      0xE7F088 // GameTracker; +0x0C playerInstance
 #define ADDR_POST_MESSAGE      0x5B3750 // void PostMessage(Instance* target, int msg, void* data) cdecl
 #define ADDR_CALLSITE_HIT_RAY  0x6C6ABC // PostMessage(victim, damage) for instant-hit shots (lightning)
 #define ADDR_CALLSITE_HIT_PROJ 0x6C9151 // PostMessage(victim, damage) for a direct projectile hit
@@ -88,10 +83,6 @@ typedef void (__cdecl *FontSetCursor_t)(float x, float y);
 typedef void (__fastcall *FontPrint_t)(void* font, void* edx, const char* text, int backdrop);
 typedef float (__fastcall *FontGetHeight_t)(void* font, void* edx);
 typedef float (__fastcall *FontGetWidth_t)(void* font, void* edx, const char* text);
-typedef char* (__cdecl *TrackerByName_t)(const char* name);
-typedef char (__cdecl *PollLoadQueue_t)(void);
-typedef char* (__cdecl *BirthNoParent_t)(int unitId, float* pos, float* rot, void* intro, void* object,
-                                         int modelNum, int initEffects);
 typedef void (__cdecl *PostMessage_t)(char* target, int message, void* data);
 typedef union { int i; float f; void* p; } Arg;
 typedef void (__cdecl *Explode_t)(Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg);
@@ -122,21 +113,8 @@ typedef struct { const char* label; float mult; } Level;
 static const Level g_powerLevels[] = { { "x1", 1.0f }, { "x3", 3.0f }, { "x10", 10.0f } };
 #define NUM_POWER ((int)(sizeof g_powerLevels / sizeof g_powerLevels[0]))
 
-// Debug enemy spawner (objects from objectlist.txt that exist as .drm in bigfile.000).
-typedef struct { const char* object; const char* label; } EnemyType;
-static const EnemyType g_enemies[] = {
-    { "yeti_thrall",    "Yeti Thrall" },
-    { "viking_thrall",  "Viking Thrall" },
-    { "mayan_thrall",   "Mayan Thrall" },
-    { "panther_thrall", "Panther Thrall" },
-    { "tiger",          "Tiger" },
-    { "merc_deux",      "Mercenary" },
-};
-#define NUM_ENEMIES ((int)(sizeof g_enemies / sizeof g_enemies[0]))
-
 static int g_bolt;            // index into g_bolts
 static int g_power;           // index into g_powerLevels
-static int g_enemy;           // index into g_enemies
 static int g_powerHooked;     // damage hooks installed
 static int g_slowMo;
 static int g_slowSpeed = 35;  // percent of normal speed
@@ -547,37 +525,8 @@ static void ApplySlowMo(int playing)
     }
 }
 
-// --- debug: enemy spawner ---------------------------------------------------------------------
-static void SpawnEnemy(void)
-{
-    char* gt = (char*)ADDR_GAME_TRACKER;
-    char* lara = *(char**)(gt + 0x0C);
-    const EnemyType* e = &g_enemies[g_enemy];
-    if (!lara || !Readable(lara, 0x40)) { Status("Spawn: no player loaded"); return; }
-    if (ObjectId(e->object) <= 0) { Status("Spawn: %s not in object list", e->object); return; }
-
-    char* tracker = ((TrackerByName_t)ADDR_TRACKER_BY_NAME)(e->object);
-    if (!tracker) { Status("Spawn: could not request %s", e->object); return; }
-    DWORD t0 = GetTickCount();
-    while (*(short*)(tracker + 0xE) != 2 && ((PollLoadQueue_t)ADDR_POLL_LOAD_QUEUE)() &&
-           GetTickCount() - t0 < 20000) {}
-    void* object = *(void**)(tracker + 8);
-    if (*(short*)(tracker + 0xE) != 2 || !object) { Status("Spawn: %s failed to load", e->label); return; }
-
-    // cdc vectors are 16-byte aligned (x, y, z, w); rotation is Euler radians, z = heading.
-    static float pos[4] __attribute__((aligned(16))), rot[4] __attribute__((aligned(16)));
-    memcpy(pos, lara + 0x20, sizeof pos);
-    memcpy(rot, lara + 0x30, sizeof rot);
-    float yaw = rot[2];
-    pos[0] += sinf(yaw) * 350.0f; // yaw 0 looks along -Y
-    pos[1] -= cosf(yaw) * 350.0f;
-    rot[2] = yaw + 3.14159265f;   // face Lara
-    char* inst = ((BirthNoParent_t)ADDR_BIRTH_NO_PARENT)(*(int*)(gt + 0xC0), pos, rot, NULL, object, 0, 1);
-    Status("Spawned %s%s (load %lu ms)", e->label, inst ? "" : " - FAILED", GetTickCount() - t0);
-}
-
 // --- overlay menu -----------------------------------------------------------------------------
-enum { M_BOLT, M_POWER, M_SLOWMO, M_SLOW_SPEED, M_ENEMY, M_SPAWN, M_GIVE_HAMMER, M_COUNT };
+enum { M_BOLT, M_POWER, M_SLOWMO, M_SLOW_SPEED, M_GIVE_HAMMER, M_COUNT };
 
 static int KeyPressed(int vk)
 {
@@ -628,12 +577,6 @@ static void RunMenuItem(int item)
         Status("Slow motion speed: %d%%", g_slowSpeed);
         break;
     }
-    case M_ENEMY:
-        g_enemy = (g_enemy + 1) % NUM_ENEMIES;
-        SaveIniInt("SpawnEnemy", g_enemy);
-        Status("Enemy to spawn: %s", g_enemies[g_enemy].label);
-        break;
-    case M_SPAWN: SpawnEnemy(); break;
     case M_GIVE_HAMMER: GiveHammerNow(); break;
     }
 }
@@ -726,10 +669,6 @@ static void DrawMenu(void)
     rows[M_SLOW_SPEED].color = COL_VALUE;
     snprintf(rows[M_GIVE_HAMMER].label, sizeof rows[0].label, "Give Thor's Hammer now");
     rows[M_GIVE_HAMMER].color = COL_VALUE;
-    snprintf(rows[M_ENEMY].label, sizeof rows[0].label, "Debug: enemy type");
-    snprintf(rows[M_ENEMY].value, sizeof rows[0].value, "%s", g_enemies[g_enemy].label);
-    rows[M_ENEMY].color = COL_VALUE;
-    snprintf(rows[M_SPAWN].label, sizeof rows[0].label, "Debug: spawn enemy in front of Lara");
 
     char title[] = "THOR'S HAMMER MOD";
     char ver[] = "v" MOD_VERSION;
@@ -870,9 +809,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         g_slowSpeed = GetPrivateProfileIntA("ThorHammer", "SlowMoSpeed", 35, g_iniPath);
         g_bolt      = GetPrivateProfileIntA("ThorHammer", "BoltType", 0, g_iniPath);
         g_power     = GetPrivateProfileIntA("ThorHammer", "Power", 0, g_iniPath);
-        g_enemy     = GetPrivateProfileIntA("ThorHammer", "SpawnEnemy", 0, g_iniPath);
         if (g_bolt < 0 || g_bolt >= NUM_BOLTS) g_bolt = 0;
-        if (g_enemy < 0 || g_enemy >= NUM_ENEMIES) g_enemy = 0;
         if (g_power < 0 || g_power >= NUM_POWER) g_power = 0;
         if (g_slowSpeed < 5 || g_slowSpeed > 100) g_slowSpeed = 35;
         DeleteFileA(g_logPath);

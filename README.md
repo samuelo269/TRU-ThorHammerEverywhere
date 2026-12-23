@@ -14,7 +14,6 @@ The mod is a runtime plugin (`.asi`). It patches the game in memory only, so **n
   - Natla's Inferno: strong direct hit, smaller explosion
 - **Power:** x1 / x3 / x10 damage for hits made with the hammer. Enemies and Lara's other weapons are not affected.
 - **Slow motion** ("bullet time") toggle with selectable speed (25 / 35 / 50 / 70 %).
-- **Debug enemy spawner:** Yeti / Viking / Mayan / Panther Thrall, Tiger, Mercenary. Handy for testing the hammer anywhere.
 - **In-game overlay menu** (F7) to control everything; settings are saved automatically.
 
 ## Requirements
@@ -39,9 +38,7 @@ To uninstall, delete `ThorHammerEverywhere.asi` (and the `.ini` / `.log`).
 | **2** | Cycle power |
 | **3** | Toggle slow motion |
 | **4** | Cycle slow-motion speed |
-| **5** | Debug: cycle enemy type |
-| **6** | Debug: spawn enemy in front of Lara |
-| **7** | Give Thor's Hammer now |
+| **5** | Give Thor's Hammer now |
 | **F6** | Toggle slow motion (works without the menu) |
 
 The number keys only act while the menu is open (the numpad works too).
@@ -54,7 +51,6 @@ The number keys only act while the menu is open (the numpad works too).
 [ThorHammer]
 BoltType=0      ; 0 Lightning, 1 Natla's Fireball, 2 Natla's Inferno
 Power=0         ; 0 x1, 1 x3, 2 x10
-SpawnEnemy=0    ; 0 Yeti Thrall, 1 Viking Thrall, 2 Mayan Thrall, 3 Panther Thrall, 4 Tiger, 5 Mercenary
 SlowMoSpeed=35  ; percent of normal speed
 SlowMoKey=117   ; virtual-key code (117 = F6, 0 = disabled)
 MenuKey=118     ; virtual-key code (118 = F7)
