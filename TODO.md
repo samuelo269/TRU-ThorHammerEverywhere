@@ -6,7 +6,8 @@ See [CLAUDE.md](CLAUDE.md) for context, addresses and findings.
 
 The debug enemy spawner was removed (user request). Slow motion stays.
 
-- [ ] Quick check in game: the mod loads, and Power with a single Inferno shot logs `Power: hit ...`.
+- [x] User-tested in game: loads, gives the hammer to a save without it, bolt types and slow motion work.
+- [ ] Still unconfirmed: Power with a single direct Inferno hit should log `Power: hit ...`.
 - [ ] User uploads `ThorHammerEverywhere-v0.6.6.zip` as a GitHub Release.
 
 ## Ideas / future work

@@ -23,8 +23,8 @@ The mod is a runtime plugin (`.asi`). It patches the game in memory only, so **n
 
 ## Installation
 
-1. Install [TRLAU-menu-hook](https://github.com/TheIndra55/TRLAU-menu-hook) into the game folder (follow its instructions).
-2. Copy `ThorHammerEverywhere.asi` and `ThorHammerEverywhere.ini` into the game folder (next to `tru.exe`).
+1. Install the mod loader: download **TR8-Menu-Hook** (the Underworld version of TRLAU-menu-hook) from its [Releases page](https://github.com/TheIndra55/TRLAU-menu-hook/releases). Back up the game's original `binkw32.dll`, then extract all files into the game folder and overwrite it.
+2. Download the `ThorHammerEverywhere` zip from this project's [Releases page](https://github.com/samuelo269/TRU-ThorHammerEverywhere/releases). Extract `ThorHammerEverywhere.asi` and `ThorHammerEverywhere.ini` into the game folder (next to `tru.exe`).
 3. Start the game. **Start a new game**, or load a save. The hammer is added automatically.
 
 To uninstall, delete `ThorHammerEverywhere.asi` (and the `.ini` / `.log`).
