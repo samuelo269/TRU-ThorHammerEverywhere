@@ -13,7 +13,7 @@ Results from the v0.6.3 test:
 
 Tasks:
 - [ ] **Bolt types:** keep only Lightning (71), Natla's Fireball (64) and the adrenaline fireball (792). Remove Grenade (78) from `g_bolts`.
-- [ ] **Rename** "Natla's Fireball (Adrenaline)" in the menu, INI comment and README.
+- [ ] **Rename** "Natla's Fireball (Adrenaline)" to **"Natla's Inferno"** (chosen by the user) in the menu, INI comment and README.
   - Waiting for the user's choice between "Natla's Inferno", "Natla's Wrath" and "Empowered Fireball". Ask if not decided.
   - Existing INI `BoltType` indexes 0–2 stay valid; 3 (Grenade) must clamp to 0.
 - [ ] **Remove Power:**
