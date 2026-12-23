@@ -9,7 +9,7 @@ This file hands the project over to Claude (or any AI coding assistant). Read it
 - The game exe is **never** modified on disk; all patches happen in memory at runtime.
 - The ASI is loaded by [TRLAU-menu-hook](https://github.com/TheIndra55/TRLAU-menu-hook), which provides the `binkw32.dll` proxy, `TR8-Menu-Hook.asi` and its own F8 menu.
 
-**Current version: 0.6.3** (`MOD_VERSION` in `src/ThorHammerEverywhere.c`).
+**Current version: 0.6.5** (`MOD_VERSION` in `src/ThorHammerEverywhere.c`).
 
 ## Working with the user
 
@@ -27,12 +27,12 @@ This file hands the project over to Claude (or any AI coding assistant). Read it
 | Game folder | `D:\Steam\steamapps\common\Tomb Raider Underworld` |
 | Workspace | `D:\TRU-Modding` |
 | This repo | `D:\TRU-Modding\repo` |
-| Old dev copy of source (pre-repo, keep in sync or ignore) | `D:\TRU-Modding\src\ThorHammerEverywhere` |
 | Zig toolchain | `D:\TRU-Modding\toolchain\zig-windows-x86_64-0.13.0\zig.exe` |
 | Decrypted exe image (base 0x400000, for disassembly) | `D:\TRU-Modding\tools\tru_image.bin` |
 | Full linear disassembly cache (pickle of `(addr, mnemonic, op_str)`) | `D:\TRU-Modding\tools\alldis.pkl` |
 | Bigfile tool | `D:\TRU-Modding\tools\bigfile.py` (`--filelist=filelist_tru.txt <bigfile.000> list`) |
 | DRM section parser | `D:\TRU-Modding\tools\drm.py` |
+| Disassembler / xref helper | `D:\TRU-Modding\tools\x86dis.py` (`ADDR [N]` or `xref ADDR...`; run from `tools`) |
 | Object id → name list | `D:\TRU-Modding\tools\objectlist.txt` |
 | Extracted weapon DRMs | `D:\TRU-Modding\tools\weapons\` |
 | TRLAU-menu-hook source (great RE reference, TR8 = Underworld) | `D:\TRU-Modding\downloads\menuhook-src` |
@@ -65,7 +65,7 @@ Git: commits go to `master` at https://github.com/samuelo269/TRU-ThorHammerEvery
 - Single C file, Win32 only, no CRT tricks.
 - **thiscall** game functions are called through `__fastcall` pointers (`ecx` = this, `edx` = dummy).
 - **Hooks** rewrite `call rel32` sites (`PatchCall`).
-  - Before any patch, verify the original bytes with `Matches()`. On mismatch, log and skip; never patch blindly.
+  - Before any patch, verify with `HookCall()` / `CallsTarget()` (call sites) or `Matches()` (other bytes). On mismatch, log and skip; never patch blindly.
 - `PatchThread` waits for the SteamStub-encrypted exe to decrypt (it polls for the bytes `53 56 57 8B D9` at `0x7198D0`), then installs the hooks.
 - Per-frame logic runs in `Hook_GameLoop`, after the original `GAMELOOP_Process`:
   - `HandleInput`;
@@ -97,6 +97,25 @@ Git: commits go to `master` at https://github.com/samuelo269/TRU-ThorHammerEvery
 | `0x5DFBE0` | `GAMELOOP_Process(GameTracker*)`; only call site `0x5E0000` (hooked) |
 | `0x474C90` / `0x476BC0` / `0x475870` / `0x4758C0` | Font: SetCursor / PrintFormatted(text, backdrop) / GetHeight / GetTextWidth |
 
+### Damage (v0.6.4, from static analysis)
+| Address | Function |
+|---------|----------|
+| `0x5B3750` | `PostMessage(Instance* target, msg, data)`, cdecl; damage is message `0x11C` |
+| `0x63C9B0` | Builds the damage packet: `+0x30` shooter, `+0x34` weapon, `+0x4C` float damage |
+| `0x6C9E50` | Weapon fire; loops `projectilesPerShot` times. Effect type 1 = instant hit, 2 = projectile |
+| `0x6C64D0` | Instant hit (lightning, bullets); posts damage at `0x6C6ABC` (hooked) |
+| `0x6C8FC0` | Direct projectile hit; posts damage at `0x6C9151` (hooked) |
+| `0x6A7BD0` | Fireball explosion; calls area damage at `0x6A7C86` (hooked) |
+| `0x69F1E0` | Area damage, 17 args: 0 projectile, 1 centre damage, 4 radius, 12 shooter, 14 edge damage. Hits Lara at `0x69F50F` (hooked) |
+| `0x69B1C0` | Spawn projectile (families 7 and 0x30) |
+
+Damage values live in the projectile's block `B = [ObjectData+0xC8]`. The effect is at `B+0x18` (normal) or `B+0x84` (adrenaline); its first dword is the type.
+- Type 1: `+0x04` near damage, `+0x10` to `+0x14` damage falloff. Lightning 1000, shotgun pellet 50 to 40.
+- Type 2: `+0x1C` direct damage, `+0x30` centre damage, `+0x34` radius, `+0x40` edge damage, `+0x4C` gravity, `+0x68` lifetime.
+  - Fireball: direct 0, explosion 250 to 50, radius 650.
+  - Adrenaline fireball: direct 3000, explosion 250 to 50, radius 200.
+- Natla's attacks may use the same objects, so do not edit these values; scale at the hit instead.
+
 ### Patches
 - `0x6F5E05`: `74 0E` → `90 90` removes the per-level "hammer allowed" check (level attribute `0x40C`).
 
@@ -121,11 +140,12 @@ Git: commits go to `master` at https://github.com/samuelo269/TRU-ThorHammerEvery
   - Located in hammer ObjectData at `+0xD94` and `+0xE70`; the weapon block is `[ObjectData+0xC8]`.
   - Found at runtime by `ScanFireModes`.
   - Layout:
-    - `u8 0xFF`, `u8 mode (<16)`;
+    - `u8 0xFF`, `u8 projectilesPerShot` (shotgun 7 and 5, hammer 1 and 4);
     - `u16 projectile @+2`, `u16 concentratedProjectile @+4` (always equal);
     - `float speed @+0x0C`: hammer 0 = instant lightning, mode 1 = 4000;
     - `+0x14` range;
-    - `+0x18..+0x28` and `+0x68/+0x6C`: purpose unknown (see dead ends).
+    - `+0x18/+0x20/+0x24/+0x28` spread in degrees (shotgun 15 to 20, hammer 1), **not damage**;
+    - `+0x68/+0x6C`: purpose unknown (see dead ends).
 - **Projectile object ids:** thorbolt 71, Natla fireball 64, Natla fireball adrenaline 792, grenade 78, spear 65. Writing these into the fire mode swaps the hammer's projectile.
 
 ### Spawning enemies (works)
@@ -134,22 +154,23 @@ Git: commits go to `master` at https://github.com/samuelo269/TRU-ThorHammerEvery
 3. `INSTANCE_BirthObjectNoParent(GT->StreamUnitID, &pos, &rot, NULL, tracker->object, 0, 1)`.
 
 Notes:
-- **Forward direction:** v0.6.3 uses `pos += (-sin(yaw), +cos(yaw)) * 350`, which puts the enemy *behind* Lara. Flip the signs.
+- **Forward direction:** `(sin(yaw), -cos(yaw))`; yaw 0 looks along -Y.
 - Verified objects: `yeti_thrall`, `viking_thrall`, `mayan_thrall`, `panther_thrall`, `tiger`, `merc_deux`.
 
 ## Confirmed findings and dead ends (do not repeat)
 
 - **Natla's Fireball as a weapon** (`wp_natla_fireball`) crashes: it has no Lara-compatible model. `RemoveBannedWeapon` strips it from old saves.
 - **Spear projectile** (65) fired from the hammer does nothing. Removed.
-- **Grenade projectile** (78) gets stuck; it needs the grenade-throw arc code. To be removed.
+- **Grenade projectile** (78) gets stuck; it needs the grenade-throw arc code. Removed in 0.6.4.
 - **Natla fireballs** (64, 792) work well with speed 2500. The adrenaline version does visibly more damage, so **damage lives in the projectile object, not the hammer fire mode**.
-- **"Power"** (multiplying fire-mode floats `+0x18/+0x20/+0x24/+0x28`) has **no effect**. To be removed.
+- **Old "Power"** (multiplying fire-mode floats `+0x18/+0x20/+0x24/+0x28`) had no effect on damage because those are spread angles. 0.6.4 scales damage at the hit instead.
 - **"Rapid fire"** (multiplying `+0x68/+0x6C`) has **no effect**. Removed in 0.6.3.
-  - The memory probe (v0.6.3, F7 → 8) found **no cooldown timer**. Holding fire produced one attack and only one-shot state changes:
+  - The memory probe (v0.6.3, removed in 0.6.4) found **no cooldown timer**. It ignored values that also change while idle, so a free-running timer is not ruled out. Holding fire produced one attack and only one-shot state changes:
     - player `+0x588` 0→15, `+0x58C` 0→8;
     - hammer instance `+0x220` 0x1F0001→0x50001;
     - inventory `+0x134` -1→2.
   - Conclusion: the hammer fires once per attack animation. A real rapid fire would need animation speed or state-machine work.
+- **Bolts per shot** (raising `projectilesPerShot`, only in 0.6.4) works for lightning, but fireballs explode at once, probably by hitting each other. Removed in 0.6.5; the user does not want it.
 - **Infinite ammo** was removed (not needed; the hammer has no ammo).
 - **Main/title menu lag** exists in the unmodded game. Our game-loop hook doesn't run there. The user asked to leave it for a separate mod.
   - PCGamingWiki registry tweaks were applied (`DisableDynamicTextures=0`, `DontDeferShaderCreation=0`).

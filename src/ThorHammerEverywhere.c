@@ -1,19 +1,18 @@
 // ThorHammerEverywhere.asi - Tomb Raider: Underworld (Steam/PC v1.1, tru.exe 2008-12-16)
 // - Always gives Lara Thor's Hammer on level start / save load / costume change
 // - Always removes the per-level "hammer allowed" restriction (attribute 0x40C)
-// - Hammer bolt types: swap the hammer's projectile (lightning, Natla's fireball, ...)
-// - Power multiplier for the hammer (experimental)
+// - Hammer bolt types: swap the hammer's projectile (lightning, Natla's fireballs)
+// - Power: scales the damage of hits made by Lara's hammer
 // - Slow-motion ("bullet time") toggle via hotkey
-// - F7 in-game overlay menu (+ debug enemy spawner and fire-rate probe)
+// - F7 in-game overlay menu (+ debug enemy spawner)
 // - Strips Natla's Fireball weapon (added by v0.4) from the inventory: it has no model for Lara
 #include <windows.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-#define MOD_VERSION "0.6.3"
+#define MOD_VERSION "0.6.5"
 
 // --- game addresses ---------------------------------------------------------------------------
 #define ADDR_INIT_FROM_LISTS   0x7198D0 // Inventory::InitFromLists(lists) thiscall, ret 4
@@ -48,6 +47,13 @@
 #define ADDR_POLL_LOAD_QUEUE   0x5C1DA0 // bool STREAM_PollLoadQueue() cdecl
 #define ADDR_BIRTH_NO_PARENT   0x5BD0F0 // Instance* INSTANCE_BirthObjectNoParent(unit, pos, rot, intro, obj, model, fx)
 
+#define ADDR_POST_MESSAGE      0x5B3750 // void PostMessage(Instance* target, int msg, void* data) cdecl
+#define ADDR_CALLSITE_HIT_RAY  0x6C6ABC // PostMessage(victim, damage) for instant-hit shots (lightning)
+#define ADDR_CALLSITE_HIT_PROJ 0x6C9151 // PostMessage(victim, damage) for a direct projectile hit
+#define ADDR_EXPLODE           0x69F1E0 // area damage, 17 stack args, cdecl
+#define ADDR_CALLSITE_EXPLODE  0x6A7C86 // the explosion of family-7 projectiles (fireballs)
+#define ADDR_CALLSITE_EXP_LARA 0x69F50F // PostMessage(Lara, damage) inside the area damage function
+
 #define NUM_SLOTS     15
 #define HAMMER_SLOT   2
 #define OBJ_NAME_OFS  0x60 // Object::name
@@ -55,6 +61,11 @@
 #define HAMMER_OBJECT "wp_thorhammer"
 #define BANNED_WEAPON "wp_natla_fireball"
 #define PR_THORBOLT   71
+
+// Damage message (0x11C) payload.
+#define DMG_SHOOTER_OFS 0x30 // Instance* shooter
+#define DMG_WEAPON_OFS  0x34 // Instance* weapon (NULL for instant-hit shots)
+#define DMG_AMOUNT_OFS  0x4C // float damage
 
 typedef struct {
     unsigned short* ids;
@@ -81,14 +92,13 @@ typedef char* (__cdecl *TrackerByName_t)(const char* name);
 typedef char (__cdecl *PollLoadQueue_t)(void);
 typedef char* (__cdecl *BirthNoParent_t)(int unitId, float* pos, float* rot, void* intro, void* object,
                                          int modelNum, int initEffects);
+typedef void (__cdecl *PostMessage_t)(char* target, int message, void* data);
+typedef union { int i; float f; void* p; } Arg;
+typedef void (__cdecl *Explode_t)(Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg);
 
 static const unsigned char kInitPrologue[] = { 0x53, 0x56, 0x57, 0x8B, 0xD9 };
-static const unsigned char kCall1[] = { 0xE8, 0xD0, 0x97, 0xFF, 0xFF };
-static const unsigned char kCall2[] = { 0xE8, 0xB5, 0x97, 0xFF, 0xFF };
 static const unsigned char kHammerJe[] = { 0x74, 0x0E };
 static const unsigned char kHammerNop[] = { 0x90, 0x90 };
-static const unsigned char kCallRestore[] = { 0xE8, 0xBB, 0x5D, 0xFF, 0xFF };
-static const unsigned char kCallGameLoop[] = { 0xE8, 0xDB, 0xFB, 0xFF, 0xFF };
 
 // --- configuration ----------------------------------------------------------------------------
 typedef struct {
@@ -98,10 +108,9 @@ typedef struct {
 } BoltType;
 
 static const BoltType g_bolts[] = {
-    { 71,  "Lightning",                     0.0f },
-    { 64,  "Natla's Fireball",              2500.0f },
-    { 792, "Natla's Fireball (Adrenaline)", 2500.0f },
-    { 78,  "Grenade",                       2000.0f },
+    { 71,  "Lightning",        0.0f },    // 1000 damage, instant hit
+    { 64,  "Natla's Fireball", 2500.0f }, // explosion only: 250 (centre) to 50 (edge), radius 650
+    { 792, "Natla's Inferno",  2500.0f }, // 3000 direct hit + the same explosion with radius 200
 };
 #define NUM_BOLTS ((int)(sizeof g_bolts / sizeof g_bolts[0]))
 
@@ -109,7 +118,7 @@ static const int g_slowSpeeds[] = { 25, 35, 50, 70 };
 #define NUM_SLOW_SPEEDS ((int)(sizeof g_slowSpeeds / sizeof g_slowSpeeds[0]))
 
 typedef struct { const char* label; float mult; } Level;
-// Multiplier for the fire-mode damage factors.
+// Multiplier for the damage of hammer hits.
 static const Level g_powerLevels[] = { { "x1", 1.0f }, { "x3", 3.0f }, { "x10", 10.0f } };
 #define NUM_POWER ((int)(sizeof g_powerLevels / sizeof g_powerLevels[0]))
 
@@ -128,6 +137,7 @@ static const EnemyType g_enemies[] = {
 static int g_bolt;            // index into g_bolts
 static int g_power;           // index into g_powerLevels
 static int g_enemy;           // index into g_enemies
+static int g_powerHooked;     // damage hooks installed
 static int g_slowMo;
 static int g_slowSpeed = 35;  // percent of normal speed
 static int g_slowApplied;
@@ -196,6 +206,19 @@ static void PatchCall(DWORD site, void* target)
     c[0] = 0xE8;
     *(DWORD*)(c + 1) = (DWORD)target - (site + 5);
     WriteMem(site, c, 5);
+}
+
+static int CallsTarget(DWORD site, DWORD target)
+{
+    return Readable((void*)site, 5) && *(unsigned char*)site == 0xE8 && *(DWORD*)(site + 1) + site + 5 == target;
+}
+
+// Redirects a "call rel32" at site to hook, but only if it currently calls target.
+static int HookCall(DWORD site, DWORD target, void* hook)
+{
+    if (!CallsTarget(site, target)) return 0;
+    PatchCall(site, hook);
+    return 1;
 }
 
 // --- game helpers -----------------------------------------------------------------------------
@@ -308,17 +331,15 @@ static void __fastcall Hook_RestoreInventory(void* inv, void* edx)
 
 // --- hammer bolt types ------------------------------------------------------------------------
 // The hammer's object data contains its fire modes. Each starts with
-// { u8 ammoType (0xFF = none), u8 mode, u16 projectile, u16 projectileConcentrated, u8, u8 clip,
-//   u32, float projectileSpeed @+0x0C, ... } (0x47 = pr_thorbolt). The hammer's main mode has speed 0
-// (instant lightning), so other projectiles need a launch speed or they just hang in the air.
+// { u8 ammoType (0xFF = none), u8 projectilesPerShot, u16 projectile, u16 projectileConcentrated, u8, u8 clip,
+//   u32, float projectileSpeed @+0x0C, float range @+0x14, float spread (degrees) @+0x18.. }. The hammer's main
+// mode has speed 0 (instant lightning), so other projectiles need a launch speed or they just hang in the air.
+// Damage is NOT stored here: it belongs to the projectile object (see "hammer damage" below).
 #define MAX_FIRE_MODES 4
 #define FIRE_SPEED_OFS 0x0C
-static const int kDamageOfs[4] = { 0x18, 0x20, 0x24, 0x28 }; // damage factors (shotgun 15, others 1-5)
-
-typedef struct { float speed, damage[4]; } FireOrig;
 static char* g_hammerObj;
 static unsigned char* g_fireModes[MAX_FIRE_MODES];
-static FireOrig g_fireOrig[MAX_FIRE_MODES];
+static float g_origSpeed[MAX_FIRE_MODES];
 static int g_fireCount;
 static int g_boltApplied = PR_THORBOLT;
 static DWORD g_requestTick[NUM_BOLTS];
@@ -350,9 +371,7 @@ static int ScanFireModes(const unsigned char* base, size_t len)
         int n = g_fireCount++;
         g_fireModes[n] = (unsigned char*)(base + i);
         if (keepOrig) continue;
-        FireOrig* o = &g_fireOrig[n];
-        o->speed = *FireF(n, FIRE_SPEED_OFS);
-        for (int k = 0; k < 4; k++) o->damage[k] = *FireF(n, kDamageOfs[k]);
+        g_origSpeed[n] = *FireF(n, FIRE_SPEED_OFS);
     }
     return g_fireCount;
 }
@@ -393,12 +412,14 @@ static int FindHammerFireModes(void)
         size_t avail = (size_t)((char*)mbi.BaseAddress + mbi.RegionSize - p);
         if (ScanFireModes((unsigned char*)p, avail < 0x3000 ? avail : 0x3000))
             Log("Hammer fire modes found: object %p, data %p (candidate %d), %d modes at +%X/+%X, "
-                "speed %.0f, damage %.1f/%.1f/%.1f/%.1f",
+                "speed %.0f",
                 obj, p, c, g_fireCount, (unsigned)((char*)g_fireModes[0] - p),
-                (unsigned)((char*)g_fireModes[g_fireCount - 1] - p), g_fireOrig[0].speed,
-                g_fireOrig[0].damage[0], g_fireOrig[0].damage[1], g_fireOrig[0].damage[2], g_fireOrig[0].damage[3]);
+                (unsigned)((char*)g_fireModes[g_fireCount - 1] - p),
+                g_origSpeed[0]);
     }
-    if (!g_fireCount) {
+    static char* warnedObj; // this runs several times per second, so warn once per object
+    if (!g_fireCount && warnedObj != obj) {
+        warnedObj = obj;
         Log("WARNING: hammer fire modes not found (object %p); bolt types disabled", obj);
         DumpObject(obj);
     }
@@ -420,18 +441,97 @@ static void ApplyBolt(void)
     }
     int want = g_bolts[bolt].object;
     if (!FindHammerFireModes()) return;
-    float power = g_powerLevels[g_power].mult;
     for (int i = 0; i < g_fireCount; i++) {
-        const FireOrig* o = &g_fireOrig[i];
         unsigned short* ids = FireIds(i);
         ids[0] = ids[1] = (unsigned short)want;
-        *FireF(i, FIRE_SPEED_OFS) = g_bolts[bolt].speed > 0.0f ? g_bolts[bolt].speed : o->speed;
-        for (int k = 0; k < 4; k++) *FireF(i, kDamageOfs[k]) = o->damage[k] * power;
+        *FireF(i, FIRE_SPEED_OFS) = g_bolts[bolt].speed > 0.0f ? g_bolts[bolt].speed : g_origSpeed[i];
     }
     if (g_boltApplied != want) {
         g_boltApplied = want;
         Log("Hammer projectile set to object %d (speed %.0f)", want, *FireF(0, FIRE_SPEED_OFS));
     }
+}
+
+// --- hammer damage ----------------------------------------------------------------------------
+// Damage lives in the projectile object, which Natla's own attacks share, so the data is left alone.
+// Instead the damage is scaled when a hit is delivered, and only if it came from Lara's hammer.
+static float g_explosionMult = 1.0f; // != 1 while one of Lara's scaled fireballs explodes
+
+static char* LaraInstance(void) { return *(char**)(ADDR_GAME_TRACKER + 0x0C); }
+
+static int IsHammer(char* weapon)
+{
+    static int hammerId;
+    if (hammerId <= 0) hammerId = ObjectId(HAMMER_OBJECT);
+    char* obj = hammerId > 0 ? LoadedObject(hammerId) : NULL;
+    return weapon && obj && *(char**)(weapon + INST_OBJ_OFS) == obj;
+}
+
+static int HoldsHammer(void)
+{
+    char* player = *(char**)ADDR_PLAYER_PTR;
+    void* inv = GetInventory();
+    int slot = player ? (signed char)player[0x50D] : -1;
+    return inv && slot >= 0 && slot < NUM_SLOTS && IsHammer((char*)((GetWeapon_t)ADDR_GET_WEAPON)(inv, 0, slot, 0));
+}
+
+static void ScaleHit(char* dmg, int fromHammer)
+{
+    if (!fromHammer) return;
+    float* amount = (float*)(dmg + DMG_AMOUNT_OFS);
+    float before = *amount;
+    *amount *= g_powerLevels[g_power].mult;
+    Log("Power: hit %.0f -> %.0f", before, *amount);
+}
+
+static void __cdecl Hook_RayHit(char* target, int message, char* dmg)
+{
+    if (g_power && dmg) ScaleHit(dmg, *(char**)(dmg + DMG_SHOOTER_OFS) == LaraInstance() && HoldsHammer());
+    ((PostMessage_t)ADDR_POST_MESSAGE)(target, message, dmg);
+}
+
+static void __cdecl Hook_ProjectileHit(char* target, int message, char* dmg)
+{
+    if (g_power && dmg)
+        ScaleHit(dmg, *(char**)(dmg + DMG_SHOOTER_OFS) == LaraInstance() && IsHammer(*(char**)(dmg + DMG_WEAPON_OFS)));
+    ((PostMessage_t)ADDR_POST_MESSAGE)(target, message, dmg);
+}
+
+// a0 = projectile instance, a1 = damage at the centre, a12 = shooter, a14 = damage at the edge.
+static void __cdecl Hook_Explode(Arg a0, Arg a1, Arg a2, Arg a3, Arg a4, Arg a5, Arg a6, Arg a7, Arg a8,
+                                 Arg a9, Arg a10, Arg a11, Arg a12, Arg a13, Arg a14, Arg a15, Arg a16)
+{
+    if (g_power && a0.p && a12.p && a12.p == LaraInstance()) {
+        char* obj = *(char**)((char*)a0.p + INST_OBJ_OFS);
+        for (int i = 1; i < NUM_BOLTS; i++)
+            if (obj && obj == LoadedObject(g_bolts[i].object)) g_explosionMult = g_powerLevels[g_power].mult;
+        if (g_explosionMult != 1.0f)
+            Log("Power: explosion %.0f/%.0f x%.0f, radius %.0f", a1.f, a14.f, g_explosionMult, a4.f);
+        a1.f *= g_explosionMult;
+        a14.f *= g_explosionMult;
+    }
+    ((Explode_t)ADDR_EXPLODE)(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16);
+    g_explosionMult = 1.0f;
+}
+
+// Lara can be caught in her own explosion: she only takes the normal damage, whatever the power.
+static void __cdecl Hook_ExplosionHitsLara(char* target, int message, char* dmg)
+{
+    if (dmg && g_explosionMult != 1.0f) *(float*)(dmg + DMG_AMOUNT_OFS) /= g_explosionMult;
+    ((PostMessage_t)ADDR_POST_MESSAGE)(target, message, dmg);
+}
+
+// All or nothing: scaling explosions without protecting Lara would be worse than no power option.
+static int InstallDamageHooks(void)
+{
+    if (!CallsTarget(ADDR_CALLSITE_HIT_RAY, ADDR_POST_MESSAGE) || !CallsTarget(ADDR_CALLSITE_HIT_PROJ, ADDR_POST_MESSAGE) ||
+        !CallsTarget(ADDR_CALLSITE_EXP_LARA, ADDR_POST_MESSAGE) || !CallsTarget(ADDR_CALLSITE_EXPLODE, ADDR_EXPLODE))
+        return 0;
+    PatchCall(ADDR_CALLSITE_EXP_LARA, (void*)Hook_ExplosionHitsLara);
+    PatchCall(ADDR_CALLSITE_EXPLODE, (void*)Hook_Explode);
+    PatchCall(ADDR_CALLSITE_HIT_RAY, (void*)Hook_RayHit);
+    PatchCall(ADDR_CALLSITE_HIT_PROJ, (void*)Hook_ProjectileHit);
+    return 1;
 }
 
 // --- slow motion ------------------------------------------------------------------------------
@@ -469,120 +569,15 @@ static void SpawnEnemy(void)
     memcpy(pos, lara + 0x20, sizeof pos);
     memcpy(rot, lara + 0x30, sizeof rot);
     float yaw = rot[2];
-    pos[0] -= sinf(yaw) * 350.0f;
-    pos[1] += cosf(yaw) * 350.0f;
-    rot[2] = yaw + 3.14159265f;
+    pos[0] += sinf(yaw) * 350.0f; // yaw 0 looks along -Y
+    pos[1] -= cosf(yaw) * 350.0f;
+    rot[2] = yaw + 3.14159265f;   // face Lara
     char* inst = ((BirthNoParent_t)ADDR_BIRTH_NO_PARENT)(*(int*)(gt + 0xC0), pos, rot, NULL, object, 0, 1);
     Status("Spawned %s%s (load %lu ms)", e->label, inst ? "" : " - FAILED", GetTickCount() - t0);
 }
 
-// --- debug: fire-rate probe -------------------------------------------------------------------
-// Samples memory around Lara and the hammer for 6 s (2 s idle, 4 s shooting) and logs every dword
-// that only changes while shooting; used to find the hammer's real fire cooldown.
-#define PROBE_REGIONS   5
-#define PROBE_INTERVAL  25
-#define PROBE_IDLE      80
-#define PROBE_SAMPLES   240
-typedef struct { const char* name; char* base; unsigned size; } ProbeRegion;
-static ProbeRegion g_probeRegion[PROBE_REGIONS];
-static unsigned g_probeDwords;
-static unsigned* g_probeData;
-static int g_probeCount = -1;
-static DWORD g_probeNext;
-
-static int ProbeAddRegion(int i, const char* name, char* base, unsigned size)
-{
-    for (int k = 0; k < i; k++) if (g_probeRegion[k].base == base) base = NULL;
-    if (!Readable(base, size)) base = NULL;
-    g_probeRegion[i].name = name;
-    g_probeRegion[i].base = base;
-    g_probeRegion[i].size = base ? size : 0;
-    return base ? (int)(size / 4) : 0;
-}
-
-static void StartProbe(void)
-{
-    char* lara = *(char**)(ADDR_GAME_TRACKER + 0x0C);
-    char* player = *(char**)ADDR_PLAYER_PTR;
-    void* inv = GetInventory();
-    if (!lara || !player || !inv) { Status("Probe: no player loaded"); return; }
-    int slot = FindWeaponSlot(inv, HAMMER_OBJECT);
-    char* weapon = slot >= 0 ? (char*)((GetWeapon_t)ADDR_GET_WEAPON)(inv, 0, slot, 0) : NULL;
-    char* wdata = weapon && Readable(weapon + 0x50, 4) ? *(char**)(weapon + 0x50) : NULL;
-    unsigned n = 0;
-    n += ProbeAddRegion(0, "lara", lara, 0x800);
-    n += ProbeAddRegion(1, "player", player, 0x1000);
-    n += ProbeAddRegion(2, "inventory", (char*)inv, 0x400);
-    n += ProbeAddRegion(3, "hammer", weapon, 0x400);
-    n += ProbeAddRegion(4, "hammerData", wdata, 0x400);
-    free(g_probeData);
-    g_probeData = (unsigned*)calloc((size_t)n * PROBE_SAMPLES, 4);
-    if (!g_probeData) { Status("Probe: out of memory"); return; }
-    g_probeDwords = n;
-    g_probeCount = 0;
-    g_probeNext = GetTickCount();
-    Log("Probe start: lara %p player %p inv %p hammer slot %d inst %p data %p (current slot %d)",
-        lara, player, inv, slot, weapon, wdata, (signed char)player[0x50D]);
-}
-
-static void FormatDword(char* out, size_t n, unsigned v)
-{
-    float f; memcpy(&f, &v, 4);
-    unsigned exp = (v >> 23) & 0xFF;
-    if (v == 0) snprintf(out, n, "0");
-    else if (exp > 90 && exp < 170) snprintf(out, n, "%.3g", f);
-    else snprintf(out, n, "#%X", v);
-}
-
-static void FinishProbe(void)
-{
-    int lines = 0;
-    Log("Probe result: dwords that changed only while shooting (values every 250 ms):");
-    unsigned idx = 0;
-    for (int r = 0; r < PROBE_REGIONS; r++) {
-        for (unsigned d = 0; d < g_probeRegion[r].size / 4; d++, idx++) {
-            int idleChange = 0, fireChange = 0;
-            for (int s = 1; s < PROBE_SAMPLES; s++) {
-                unsigned a = g_probeData[(size_t)(s - 1) * g_probeDwords + idx];
-                unsigned b = g_probeData[(size_t)s * g_probeDwords + idx];
-                if (a != b) { if (s < PROBE_IDLE) idleChange = 1; else fireChange++; }
-            }
-            if (idleChange || !fireChange || lines >= 400) continue;
-            char line[512], v[24];
-            int len = snprintf(line, sizeof line, "  %s+%03X (%d changes):", g_probeRegion[r].name, d * 4, fireChange);
-            for (int s = PROBE_IDLE - 1; s < PROBE_SAMPLES && len < (int)sizeof line - 24; s += 10) {
-                FormatDword(v, sizeof v, g_probeData[(size_t)s * g_probeDwords + idx]);
-                len += snprintf(line + len, sizeof line - len, " %s", v);
-            }
-            Log("%s", line);
-            lines++;
-        }
-    }
-    Log("Probe end (%d lines)", lines);
-    free(g_probeData);
-    g_probeData = NULL;
-    g_probeCount = -1;
-    Status("Probe finished - send ThorHammerEverywhere.log");
-}
-
-static void UpdateProbe(void)
-{
-    if (g_probeCount < 0 || GetTickCount() < g_probeNext) return;
-    g_probeNext += PROBE_INTERVAL;
-    unsigned* row = g_probeData + (size_t)g_probeCount * g_probeDwords;
-    for (int r = 0; r < PROBE_REGIONS; r++) {
-        unsigned words = g_probeRegion[r].size / 4;
-        if (words && Readable(g_probeRegion[r].base, g_probeRegion[r].size))
-            memcpy(row, g_probeRegion[r].base, words * 4);
-        row += words;
-    }
-    if (g_probeCount == 0) Status("PROBE: stand still, don't shoot (2 s)...");
-    if (g_probeCount == PROBE_IDLE) Status("PROBE: HOLD FIRE NOW! (4 s)");
-    if (++g_probeCount >= PROBE_SAMPLES) FinishProbe();
-}
-
 // --- overlay menu -----------------------------------------------------------------------------
-enum { M_BOLT, M_POWER, M_SLOWMO, M_SLOW_SPEED, M_ENEMY, M_SPAWN, M_GIVE_HAMMER, M_PROBE, M_COUNT };
+enum { M_BOLT, M_POWER, M_SLOWMO, M_SLOW_SPEED, M_ENEMY, M_SPAWN, M_GIVE_HAMMER, M_COUNT };
 
 static int KeyPressed(int vk)
 {
@@ -617,6 +612,7 @@ static void RunMenuItem(int item)
                g_bolts[g_bolt].object != PR_THORBOLT && !LoadedObject(g_bolts[g_bolt].object) ? " (loading...)" : "");
         break;
     case M_POWER:
+        if (!g_powerHooked) { Status("Power is not available (see log)"); break; }
         g_power = (g_power + 1) % NUM_POWER;
         SaveIniInt("Power", g_power);
         Status("Hammer power: %s", g_powerLevels[g_power].label);
@@ -639,9 +635,6 @@ static void RunMenuItem(int item)
         break;
     case M_SPAWN: SpawnEnemy(); break;
     case M_GIVE_HAMMER: GiveHammerNow(); break;
-    case M_PROBE:
-        if (g_probeCount < 0) StartProbe();
-        break;
     }
 }
 
@@ -722,8 +715,8 @@ static void DrawMenu(void)
     snprintf(rows[M_BOLT].label, sizeof rows[0].label, "Hammer bolts");
     snprintf(rows[M_BOLT].value, sizeof rows[0].value, "%s%s", g_bolts[g_bolt].label, boltLoading ? "  (loading)" : "");
     rows[M_BOLT].color = COL_VALUE;
-    snprintf(rows[M_POWER].label, sizeof rows[0].label, "Power (experimental)");
-    snprintf(rows[M_POWER].value, sizeof rows[0].value, "%s", g_powerLevels[g_power].label);
+    snprintf(rows[M_POWER].label, sizeof rows[0].label, "Power");
+    snprintf(rows[M_POWER].value, sizeof rows[0].value, "%s", g_powerHooked ? g_powerLevels[g_power].label : "n/a");
     rows[M_POWER].color = g_power ? COL_ON : COL_VALUE;
     snprintf(rows[M_SLOWMO].label, sizeof rows[0].label, "Slow motion");
     snprintf(rows[M_SLOWMO].value, sizeof rows[0].value, "%s", g_slowMo ? "ON" : "OFF");
@@ -737,9 +730,6 @@ static void DrawMenu(void)
     snprintf(rows[M_ENEMY].value, sizeof rows[0].value, "%s", g_enemies[g_enemy].label);
     rows[M_ENEMY].color = COL_VALUE;
     snprintf(rows[M_SPAWN].label, sizeof rows[0].label, "Debug: spawn enemy in front of Lara");
-    snprintf(rows[M_PROBE].label, sizeof rows[0].label, "Debug: fire-rate probe");
-    snprintf(rows[M_PROBE].value, sizeof rows[0].value, "%s", g_probeCount >= 0 ? "RUNNING" : "");
-    rows[M_PROBE].color = COL_ON;
 
     char title[] = "THOR'S HAMMER MOD";
     char ver[] = "v" MOD_VERSION;
@@ -810,7 +800,6 @@ static void __cdecl Hook_GameLoop(void* gameTracker)
     ((GameLoop_t)ADDR_GAMELOOP)(gameTracker);
     char* player = *(char**)ADDR_PLAYER_PTR; // cleared by the game when Lara is unloaded
     HandleInput();
-    UpdateProbe();
     ApplySlowMo(player != NULL);
     if (player) {
         ++frame;
@@ -830,8 +819,8 @@ static DWORD WINAPI PatchThread(LPVOID unused)
         Sleep(5);
     }
     if (!Matches(ADDR_INIT_FROM_LISTS, kInitPrologue, sizeof kInitPrologue) ||
-        !Matches(ADDR_CALLSITE_1, kCall1, sizeof kCall1) ||
-        !Matches(ADDR_CALLSITE_2, kCall2, sizeof kCall2)) {
+        !CallsTarget(ADDR_CALLSITE_1, ADDR_INIT_FROM_LISTS) ||
+        !CallsTarget(ADDR_CALLSITE_2, ADDR_INIT_FROM_LISTS)) {
         Log("ERROR: unsupported tru.exe version (code bytes differ). Nothing patched.");
         return 0;
     }
@@ -840,8 +829,7 @@ static DWORD WINAPI PatchThread(LPVOID unused)
     PatchCall(ADDR_CALLSITE_2, (void*)Hook_InitFromLists);
     Log("Hooked inventory init (level start)");
 
-    if (Matches(ADDR_CALLSITE_RESTORE, kCallRestore, sizeof kCallRestore)) {
-        PatchCall(ADDR_CALLSITE_RESTORE, (void*)Hook_RestoreInventory);
+    if (HookCall(ADDR_CALLSITE_RESTORE, ADDR_RESTORE_INVENTORY, (void*)Hook_RestoreInventory)) {
         Log("Hooked save inventory restore");
     } else {
         Log("WARNING: save restore call bytes differ, not hooked");
@@ -854,8 +842,10 @@ static DWORD WINAPI PatchThread(LPVOID unused)
         Log("WARNING: hammer restriction bytes differ");
     }
 
-    if (Matches(ADDR_CALLSITE_GAMELOOP, kCallGameLoop, sizeof kCallGameLoop)) {
-        PatchCall(ADDR_CALLSITE_GAMELOOP, (void*)Hook_GameLoop);
+    g_powerHooked = InstallDamageHooks();
+    Log(g_powerHooked ? "Hooked hammer damage (power)" : "WARNING: damage call bytes differ, power disabled");
+
+    if (HookCall(ADDR_CALLSITE_GAMELOOP, ADDR_GAMELOOP, (void*)Hook_GameLoop)) {
         Log("Hooked game loop (F7 menu)");
     } else {
         Log("WARNING: game loop call bytes differ, menu disabled");
